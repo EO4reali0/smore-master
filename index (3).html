@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<meta name="theme-color" content="#3b2314">
+<title>S'More Master</title>
+<style>
+  :root { --bg:#1f1410; --card:#2e1f18; --text:#fff4e6; --muted:#c9b29b; --gold:#f2a93b; --go:#5cb85c; --stop:#d9534f; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui, sans-serif; background:var(--bg); color:var(--text);
+         min-height:100vh; display:flex; flex-direction:column; align-items:center; padding:24px; gap:18px; }
+  h1 { margin:8px 0 0; font-size:28px; letter-spacing:.5px; }
+  .status { width:100%; max-width:480px; background:var(--card); border-radius:16px; padding:20px; text-align:center; }
+  .state { font-size:22px; font-weight:700; }
+  .timer { font-size:64px; font-weight:800; font-variant-numeric:tabular-nums; margin:8px 0 0; color:var(--gold); min-height:78px; }
+  .hint { color:var(--muted); font-size:16px; margin-top:6px; }
+  button { width:100%; max-width:480px; border:0; border-radius:16px; padding:22px; font-size:24px; font-weight:700;
+           color:#1f1410; cursor:pointer; }
+  button:disabled { opacity:.35; }
+  #connect { background:var(--muted); }
+  #load { background:#e9d7c1; }
+  #golden { background:var(--gold); }
+  #golden small { display:block; font-size:16px; font-weight:600; }
+  #stop { background:var(--stop); color:#fff; }
+  .dot { display:inline-block; width:10px; height:10px; border-radius:50%; background:var(--stop); margin-right:6px; }
+  .dot.on { background:var(--go); }
+  .link { color:var(--muted); font-size:14px; }
+</style>
+</head>
+<body>
+  <h1>S'More Master</h1>
+  <div class="link">app version 1.2</div>
+  <div class="link"><span id="dot" class="dot"></span><span id="conn">Not connected</span></div>
+
+  <div class="status">
+    <div class="state" id="state">Tap Connect to start</div>
+    <div class="timer" id="timer"></div>
+    <div class="hint" id="hint"></div>
+  </div>
+
+  <button id="connect">Connect</button>
+  <button id="load" disabled>Raise prong to load</button>
+  <button id="golden" disabled>Golden<small>2:45 over the heat</small></button>
+  <button id="stop" disabled>Stop</button>
+  <label class="link"><input type="checkbox" id="sound" checked> Play jingles on this phone</label>
+
+<script>
+// Must match the ESP32 sketch.
+const SERVICE_UUID = '61de5a8a-cb21-4386-ab66-a7c20dc5e2b9';
+const COMMAND_UUID = '8857ac2e-32ce-4a6d-b5f6-e10c5d1c7b23';
+const STATUS_UUID  = 'a653de2d-c6a2-4544-91cc-70c860754e0b';
+
+const $ = id => document.getElementById(id);
+let device, commandChar, statusChar;
+let lastState = null;
+
+// ---------- Jingles on the phone speaker (Web Audio) ----------
+// Same notes as the Mega's buzzer tunes: [frequency in Hz (0 = rest), length in ms].
+// A triangle wave plus a quick fade in and out sounds much softer than the buzzer's square wave.
+const TUNE_STARTUP = [[523,120],[659,120],[784,120],[1047,220],[0,60],[784,100],[1047,300]];
+const TUNE_DONE    = [[784,140],[659,140],[784,140],[880,140],[784,220],[0,80],[1047,150],[1047,400]];
+let audio = null;                             // created on the first tap (browsers require a tap before sound)
+
+function unlockAudio() {
+  if (!audio) audio = new (window.AudioContext || window.webkitAudioContext)();
+  if (audio.state === 'suspended') audio.resume();
+}
+
+function playTune(tune) {
+  if (!audio || !$('sound').checked) return;
+  let t = audio.currentTime + 0.05;
+  for (const [freq, ms] of tune) {
+    const dur = ms / 1000;
+    if (freq > 0) {
+      const osc = audio.createOscillator();
+      const gain = audio.createGain();
+      osc.type = 'triangle';
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0, t);
+      gain.gain.linearRampToValueAtTime(0.5, t + 0.01);        // attack: fade in over 10 ms
+      gain.gain.exponentialRampToValueAtTime(0.001, t + dur);  // decay: fade out like a bell
+      osc.connect(gain).connect(audio.destination);
+      osc.start(t);
+      osc.stop(t + dur + 0.02);
+    }
+    t += dur + 0.025;                         // same small gap between notes as the Mega
+  }
+}
+
+const STATES = {
+  BOOTING:       ['Starting up', 'Listen for the jingle'],
+  READY_TO_LOAD: ['Ready to load', 'Push a marshmallow onto the prong, then tap Golden'],
+  FLIPPING:      ['Moving the arm', 'Hands clear'],
+  TOASTING:      ['Toasting', 'Low and slow for the perfect middle'],
+  DONE:          ['Ready to grab!', 'Cap it with a cracker, squeeze and slide it off'],
+  STOPPED:       ['Stopped', 'Tap "Raise prong to load" to go again'],
+};
+
+function setButtons(connected, state) {
+  $('connect').disabled = connected;
+  $('connect').textContent = connected ? 'Connected' : 'Connect';
+  $('load').disabled   = !connected || state === 'TOASTING' || state === 'FLIPPING';
+  $('golden').disabled = !connected || state !== 'READY_TO_LOAD';
+  $('stop').disabled   = !connected || !(state === 'TOASTING');
+}
+
+function showStatus(line) {
+  // e.g. "STATUS TOASTING 120"
+  const parts = line.trim().split(/\s+/);
+  if (parts[0] !== 'STATUS') return;
+  const state = parts[1] || 'UNKNOWN';
+  if (state !== lastState) {                  // play each jingle once, when the state changes
+    if (state === 'DONE') playTune(TUNE_DONE);
+    if (state === 'BOOTING') playTune(TUNE_STARTUP);
+    lastState = state;
+  }
+  const [title, hint] = STATES[state] || [state, ''];
+  $('state').textContent = title;
+  $('hint').textContent = hint;
+  if (state === 'TOASTING' && parts[2] !== undefined) {
+    const s = parseInt(parts[2], 10);
+    $('timer').textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+  } else {
+    $('timer').textContent = '';
+  }
+  setButtons(true, state);
+}
+
+async function send(cmd) {
+  if (!commandChar) return;
+  const data = new TextEncoder().encode(cmd);
+  try {
+    // Newer Chrome has writeValueWithResponse; older Chrome (common on spare phones) only has writeValue.
+    if (commandChar.writeValueWithResponse) await commandChar.writeValueWithResponse(data);
+    else await commandChar.writeValue(data);
+  } catch (err) {
+    $('hint').textContent = 'Could not send ' + cmd + ': ' + err.message;
+  }
+}
+
+async function connect() {
+  unlockAudio();                             // this tap is what allows the page to make sound
+  try {
+    $('conn').textContent = 'Searching...';
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{ services: [SERVICE_UUID] }, { namePrefix: 'SMore' }],
+      optionalServices: [SERVICE_UUID],
+    });
+    device.addEventListener('gattserverdisconnected', onDisconnected);
+    const server  = await device.gatt.connect();
+    const service = await server.getPrimaryService(SERVICE_UUID);
+    commandChar = await service.getCharacteristic(COMMAND_UUID);
+    statusChar  = await service.getCharacteristic(STATUS_UUID);
+    statusChar.addEventListener('characteristicvaluechanged', e =>
+      showStatus(new TextDecoder().decode(e.target.value)));
+    await statusChar.startNotifications();
+    $('dot').classList.add('on');
+    $('conn').textContent = 'Connected to ' + (device.name || 'S\'More Master');
+    setButtons(true, 'UNKNOWN');
+    playTune(TUNE_STARTUP);                  // "hello" when the phone connects
+    await send('PING');                      // ask the Mega for its current state
+  } catch (err) {
+    $('conn').textContent = 'Not connected (' + err.message + ')';
+  }
+}
+
+async function onDisconnected() {
+  $('dot').classList.remove('on');
+  $('conn').textContent = 'Connection lost, retrying...';
+  setButtons(false, 'UNKNOWN');
+  commandChar = null;
+  for (let i = 0; i < 10; i++) {             // try to reconnect for about 20 seconds
+    try {
+      await new Promise(r => setTimeout(r, 2000));
+      const server  = await device.gatt.connect();
+      const service = await server.getPrimaryService(SERVICE_UUID);
+      commandChar = await service.getCharacteristic(COMMAND_UUID);
+      statusChar  = await service.getCharacteristic(STATUS_UUID);
+      statusChar.addEventListener('characteristicvaluechanged', e =>
+        showStatus(new TextDecoder().decode(e.target.value)));
+      await statusChar.startNotifications();
+      $('dot').classList.add('on');
+      $('conn').textContent = 'Connected to ' + (device.name || 'S\'More Master');
+      await send('PING');
+      return;
+    } catch (e) { /* keep trying */ }
+  }
+  $('conn').textContent = 'Not connected. Tap Connect.';
+}
+
+$('connect').onclick = connect;
+$('load').onclick    = () => send('LOAD');
+$('golden').onclick  = () => send('START GOLDEN');
+$('stop').onclick    = () => send('STOP');
+
+if (!navigator.bluetooth) {
+  $('state').textContent = 'Bluetooth not available here';
+  $('hint').textContent = 'Open this page in Chrome on Android, served over https.';
+  $('connect').disabled = true;
+}
+</script>
+</body>
+</html>
